@@ -50,6 +50,9 @@ class ConfirmScanViewModel(
     var scanCount by mutableStateOf(0)
         private set
 
+    /** Multi-Scan sets this: faster lookups that skip the slow extras. */
+    var quickLookup = false
+
     private var job: Job? = null
     private var lastIsbn: String? = null
     private var ignoreUntil = 0L
@@ -72,7 +75,7 @@ class ConfirmScanViewModel(
         scanCount++
         job = viewModelScope.launch {
             val existing = repo.findByIsbn(isbn)
-            val outcome = lookup.lookup(isbn)
+            val outcome = lookup.lookup(isbn, quickLookup)
             state = ConfirmState.Result(isbn, outcome, existing)
         }
     }

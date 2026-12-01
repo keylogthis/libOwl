@@ -195,6 +195,10 @@ fun ConfirmScanScreen(
 fun MultiScanScreen(vm: ConfirmScanViewModel, onBack: () -> Unit, onReviewNeedsDetails: () -> Unit) {
     val tone = remember { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80) }
     DisposableEffect(Unit) { onDispose { tone.release() } }
+    DisposableEffect(vm) {
+        vm.quickLookup = true
+        onDispose { vm.quickLookup = false }
+    }
     LaunchedEffect(vm.scanCount) {
         if (vm.scanCount > 0) tone.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
     }

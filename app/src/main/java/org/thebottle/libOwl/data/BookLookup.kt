@@ -1,9 +1,12 @@
 package org.thebottle.libOwl.data
 
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -12,6 +15,9 @@ import java.util.concurrent.ConcurrentHashMap
 
 /** Title prefix used for books saved from a scan when no details could be found. */
 const val UNKNOWN_TITLE_PREFIX = "Unknown title"
+
+/** Multi-Scan: how long to wait for the second service once the first has an answer. */
+private const val QUICK_GRACE_MS = 1500L
 
 data class BookInfo(
     val isbn: String,
@@ -47,29 +53,51 @@ fun placeholderBook(isbn: String) = Book(
 class BookLookup {
     private val cache = ConcurrentHashMap<String, BookInfo>()
 
-    suspend fun lookup(isbn: String): LookupResult = coroutineScope {
-        cache[isbn]?.let { return@coroutineScope LookupResult.Found(it) }
+    /** Requests run here, not in the caller's scope, so a slow one never holds up (or outlives the wait of) the caller. */
+    private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        val ol = async(Dispatchers.IO) { runCatching { openLibrary(isbn) } }
-        val gb = async(Dispatchers.IO) { runCatching { googleBooks(isbn) } }
-        val results = listOf(ol.await(), gb.await())
-        val hits = results.mapNotNull { it.getOrNull() }
+    /**
+     * [quick] is for Multi-Scan: as soon as one service has an answer the other gets only a short grace period,
+     * requests give up sooner, and the extra description lookups are skipped. A quick result is not cached.
+     */
+    suspend fun lookup(isbn: String, quick: Boolean = false): LookupResult {
+        cache[isbn]?.let { return LookupResult.Found(it) }
 
-        when {
+        val timeout = if (quick) 5000 else 8000
+        val ol = io.async { runCatching { openLibrary(isbn, timeout) } }
+        val gb = io.async { runCatching { googleBooks(isbn, timeout) } }
+
+        var olR: Result<Partial?>?
+        var gbR: Result<Partial?>?
+        if (!quick) {
+            olR = ol.await()
+            gbR = gb.await()
+        } else if (select<Boolean> { ol.onAwait { true }; gb.onAwait { false } }) {
+            olR = ol.await()
+            gbR = if (olR.getOrNull() != null) withTimeoutOrNull(QUICK_GRACE_MS) { gb.await() } else gb.await()
+        } else {
+            gbR = gb.await()
+            olR = if (gbR.getOrNull() != null) withTimeoutOrNull(QUICK_GRACE_MS) { ol.await() } else ol.await()
+        }
+
+        val results = listOf(olR, gbR)
+        val hits = results.mapNotNull { it?.getOrNull() }
+
+        return when {
             hits.isNotEmpty() -> {
                 var info = merge(isbn, hits)
                 // Neither main lookup had a description: try Open Library's edition and work records.
-                if (info.description == null) {
+                if (info.description == null && !quick) {
                     val extra = withContext(Dispatchers.IO) { runCatching { openLibraryDescription(isbn) }.getOrNull() }
                     if (extra != null) info = info.copy(description = extra)
                 }
-                cache[isbn] = info
+                if (!quick) cache[isbn] = info
                 LookupResult.Found(info)
             }
-            results.all { it.isSuccess } -> LookupResult.NotFound
+            results.all { it?.isSuccess == true } -> LookupResult.NotFound
             else -> LookupResult.Error(
                 listOf("Open Library" to results[0], "Google Books" to results[1])
-                    .mapNotNull { (name, r) -> r.exceptionOrNull()?.let { "$name: ${describe(it)}" } }
+                    .mapNotNull { (name, r) -> r?.exceptionOrNull()?.let { "$name: ${describe(it)}" } }
                     .joinToString("; ")
             )
         }
@@ -109,8 +137,8 @@ class BookLookup {
         )
     }
 
-    private fun openLibrary(isbn: String): Partial? {
-        val body = httpGet("https://openlibrary.org/api/books?bibkeys=ISBN:$isbn&format=json&jscmd=data") ?: return null
+    private fun openLibrary(isbn: String, timeout: Int): Partial? {
+        val body = httpGet("https://openlibrary.org/api/books?bibkeys=ISBN:$isbn&format=json&jscmd=data", timeout) ?: return null
         val obj = JSONObject(body).optJSONObject("ISBN:$isbn") ?: return null
         val title = obj.optString("title").trim().ifEmpty { return null }
 
@@ -130,8 +158,8 @@ class BookLookup {
         )
     }
 
-    private fun googleBooks(isbn: String): Partial? {
-        val body = httpGet("https://www.googleapis.com/books/v1/volumes?q=isbn:$isbn&maxResults=1") ?: return null
+    private fun googleBooks(isbn: String, timeout: Int): Partial? {
+        val body = httpGet("https://www.googleapis.com/books/v1/volumes?q=isbn:$isbn&maxResults=1", timeout) ?: return null
         val items = JSONObject(body).optJSONArray("items") ?: return null
         val v = items.optJSONObject(0)?.optJSONObject("volumeInfo") ?: return null
         val title = v.optString("title").trim().ifEmpty { return null }
@@ -186,10 +214,10 @@ class BookLookup {
         Regex("\\b(1[0-9]{3}|20[0-9]{2})\\b").find(text)?.value?.toIntOrNull()
 
     /** Returns the body, null on 404, and throws on any other failure (so callers can tell "not found" from "offline"). */
-    private fun httpGet(url: String): String? {
+    private fun httpGet(url: String, timeout: Int = 8000): String? {
         val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 8000
-        conn.readTimeout = 8000
+        conn.connectTimeout = timeout
+        conn.readTimeout = timeout
         conn.setRequestProperty("User-Agent", "libOwl/0.9.1 (Android personal book catalog app)")
         conn.setRequestProperty("Accept", "application/json")
         try {
